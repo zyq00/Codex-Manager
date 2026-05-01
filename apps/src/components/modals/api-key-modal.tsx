@@ -6,9 +6,9 @@ import {
   DialogClose,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogFooter,
 } from "@/components/ui/dialog";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,14 +27,14 @@ import { useI18n } from "@/lib/i18n/provider";
 import { copyTextToClipboard } from "@/lib/utils/clipboard";
 import { findBestMatchingModel } from "@/lib/api/model-catalog";
 import { toast } from "sonner";
-import { useQueryClient, useQuery } from "@tanstack/react-query";
-import { Key, Clipboard, ShieldCheck } from "lucide-react";
-import { ApiKey } from "@/types";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Clipboard, Key, ShieldCheck } from "lucide-react";
+import { AggregateApi, ApiKey } from "@/types";
 
 const PROTOCOL_LABELS: Record<string, string> = {
-  openai_compat: "通配兼容 (Codex / Claude Code / Gemini CLI)",
-  anthropic_native: "通配兼容 (Codex / Claude Code / Gemini CLI)",
-  gemini_native: "通配兼容 (Codex / Claude Code / Gemini CLI)",
+  openai_compat: "通用兼容 (Codex / Claude Code / Gemini CLI)",
+  anthropic_native: "通用兼容 (Codex / Claude Code / Gemini CLI)",
+  gemini_native: "通用兼容 (Codex / Claude Code / Gemini CLI)",
 };
 
 const REASONING_LABELS: Record<string, string> = {
@@ -50,14 +50,12 @@ const SERVICE_TIER_LABELS: Record<string, string> = {
   fast: "Fast",
 };
 
-function normalizeEditableServiceTier(value?: string | null): string {
-  const normalized = String(value || "").trim().toLowerCase();
-  return normalized === "fast" ? "fast" : "";
-}
-
 const ROTATION_STRATEGY_LABELS: Record<string, string> = {
   account_rotation: "账号轮转",
   aggregate_api_rotation: "聚合API轮转",
+  hybrid_prefer_account_rotation: "混合-优先账号池",
+  hybrid_prefer_aggregate_api_rotation: "混合-优先API聚合",
+  hybrid_balanced_rotation: "混合-均衡模式",
 };
 
 const ACCOUNT_PLAN_FILTER_LABELS: Record<string, string> = {
@@ -73,25 +71,36 @@ const ACCOUNT_PLAN_FILTER_LABELS: Record<string, string> = {
   unknown: "未知计划",
 };
 
+const ACCOUNT_FILTER_ENABLED_STRATEGIES = new Set([
+  "account_rotation",
+  "hybrid_prefer_account_rotation",
+  "hybrid_prefer_aggregate_api_rotation",
+  "hybrid_balanced_rotation",
+]);
+
+const AGGREGATE_API_ENABLED_STRATEGIES = new Set([
+  "aggregate_api_rotation",
+  "hybrid_prefer_account_rotation",
+  "hybrid_prefer_aggregate_api_rotation",
+  "hybrid_balanced_rotation",
+]);
+
+function normalizeEditableServiceTier(value?: string | null): string {
+  const normalized = String(value || "").trim().toLowerCase();
+  return normalized === "fast" ? "fast" : "";
+}
+
+function aggregateApiLabel(item: AggregateApi): string {
+  const name = String(item.supplierName || "").trim();
+  return name || item.url || item.id;
+}
+
 interface ApiKeyModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   apiKey?: ApiKey | null;
 }
 
-/**
- * 函数 `ApiKeyModal`
- *
- * 作者: gaohongshun
- *
- * 时间: 2026-04-02
- *
- * # 参数
- * - params: 参数 params
- *
- * # 返回
- * 返回函数执行结果
- */
 export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
   const { t } = useI18n();
   const serviceStatus = useAppStore((state) => state.serviceStatus);
@@ -103,10 +112,11 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
   const [serviceTier, setServiceTier] = useState("");
   const [rotationStrategy, setRotationStrategy] = useState("account_rotation");
   const [accountPlanFilter, setAccountPlanFilter] = useState("all");
+  const [aggregateApiId, setAggregateApiId] = useState("auto");
   const [upstreamBaseUrl, setUpstreamBaseUrl] = useState("");
   const [generatedKey, setGeneratedKey] = useState("");
-
   const [isLoading, setIsLoading] = useState(false);
+
   const queryClient = useQueryClient();
   const isServiceReady = canAccessManagementRpc && serviceStatus.connected;
   const unavailableMessage = canAccessManagementRpc
@@ -126,6 +136,12 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
         return cached;
       }
     },
+    enabled: open && isServiceReady,
+  });
+
+  const { data: aggregateApis = [] } = useQuery({
+    queryKey: ["aggregate-apis"],
+    queryFn: () => accountClient.listAggregateApis(),
     enabled: open && isServiceReady,
   });
 
@@ -154,7 +170,7 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
       ];
     }
     return baseModels;
-  }, [models?.models, selectedModelInfo]);
+  }, [modelSlug, models?.models, selectedModelInfo]);
 
   const modelLabelMap = Object.fromEntries(
     visibleModels.map((model) => [model.slug, model.displayName || model.slug]),
@@ -171,6 +187,7 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
       setServiceTier("");
       setRotationStrategy("account_rotation");
       setAccountPlanFilter("all");
+      setAggregateApiId("auto");
       setUpstreamBaseUrl("");
       setGeneratedKey("");
       return;
@@ -183,23 +200,11 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
     setServiceTier(normalizeEditableServiceTier(apiKey.serviceTier));
     setRotationStrategy(apiKey.rotationStrategy || "account_rotation");
     setAccountPlanFilter(apiKey.accountPlanFilter || "all");
-    setGeneratedKey("");
+    setAggregateApiId(apiKey.aggregateApiId || "auto");
     setUpstreamBaseUrl(apiKey.upstreamBaseUrl || "");
+    setGeneratedKey("");
   }, [apiKey, open]);
 
-  /**
-   * 函数 `handleSave`
-   *
-   * 作者: gaohongshun
-   *
-   * 时间: 2026-04-02
-   *
-   * # 参数
-   * 无
-   *
-   * # 返回
-   * 返回函数执行结果
-   */
   const handleSave = async () => {
     if (!isServiceReady) {
       toast.info(
@@ -209,23 +214,27 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
       );
       return;
     }
+
     setIsLoading(true);
     try {
       const params = {
         name: name || null,
         modelSlug: !modelSlug || modelSlug === "auto" ? null : modelSlug,
         reasoningEffort:
-          !reasoningEffort || reasoningEffort === "auto"
-            ? null
-            : reasoningEffort,
-        serviceTier:
-          !serviceTier || serviceTier === "auto" ? null : serviceTier,
+          !reasoningEffort || reasoningEffort === "auto" ? null : reasoningEffort,
+        serviceTier: !serviceTier || serviceTier === "auto" ? null : serviceTier,
         protocolType,
         upstreamBaseUrl: upstreamBaseUrl || null,
         staticHeadersJson: null,
         rotationStrategy,
+        aggregateApiId:
+          AGGREGATE_API_ENABLED_STRATEGIES.has(rotationStrategy) &&
+          aggregateApiId !== "auto"
+            ? aggregateApiId
+            : null,
         accountPlanFilter:
-          rotationStrategy === "account_rotation" && accountPlanFilter !== "all"
+          ACCOUNT_FILTER_ENABLED_STRATEGIES.has(rotationStrategy) &&
+          accountPlanFilter !== "all"
             ? accountPlanFilter
             : null,
       };
@@ -242,31 +251,17 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["apikeys"] }),
         queryClient.invalidateQueries({ queryKey: ["apikey-models"] }),
+        queryClient.invalidateQueries({ queryKey: ["aggregate-apis"] }),
         queryClient.invalidateQueries({ queryKey: ["startup-snapshot"] }),
       ]);
       if (apiKey?.id) onOpenChange(false);
     } catch (err: unknown) {
-      toast.error(
-        `操作失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      toast.error(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsLoading(false);
     }
   };
 
-  /**
-   * 函数 `copyKey`
-   *
-   * 作者: gaohongshun
-   *
-   * 时间: 2026-04-02
-   *
-   * # 参数
-   * 无
-   *
-   * # 返回
-   * 返回函数执行结果
-   */
   const copyKey = async () => {
     try {
       await copyTextToClipboard(generatedKey);
@@ -278,10 +273,10 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[calc(100%-2rem)] max-w-[calc(100%-2rem)] sm:max-w-[680px] md:max-w-[760px] max-h-[90vh] overflow-y-auto glass-card border-none">
+      <DialogContent className="w-[calc(100%-2rem)] max-h-[90vh] max-w-[calc(100%-2rem)] overflow-y-auto border-none glass-card sm:max-w-[680px] md:max-w-[760px]">
         <DialogHeader>
-          <div className="flex items-center gap-3 mb-2">
-            <div className="p-2 rounded-full bg-primary/10">
+          <div className="mb-2 flex items-center gap-3">
+            <div className="rounded-full bg-primary/10 p-2">
               <Key className="h-5 w-5 text-primary" />
             </div>
             <DialogTitle>
@@ -289,7 +284,7 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
             </DialogTitle>
           </div>
           <DialogDescription>
-            {t("配置网关访问凭据，您可以绑定特定模型、推理等级或自定义上游。")}
+            {t("配置网关访问凭据，可绑定指定模型、推理等级或自定义上游。")}
           </DialogDescription>
         </DialogHeader>
 
@@ -299,8 +294,9 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
               {unavailableMessage}
             </div>
           ) : null}
-          <div className="grid grid-cols-2 gap-4 items-start">
-            <div className="grid gap-2 content-start">
+
+          <div className="grid grid-cols-2 items-start gap-4">
+            <div className="grid content-start gap-2">
               <Label htmlFor="name">{t("密钥名称 (可选)")}</Label>
               <Input
                 id="name"
@@ -310,25 +306,34 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
                 onChange={(e) => setName(e.target.value)}
               />
             </div>
-            <div className="grid gap-2 content-start">
+            <div className="grid content-start gap-2">
               <Label>{t("轮转策略")}</Label>
               <Select
                 value={rotationStrategy}
-                onValueChange={(val) => {
-                  if (!val) return;
-                  setRotationStrategy(val);
-                }}
+                onValueChange={(value) => value && setRotationStrategy(value)}
                 disabled={!isServiceReady}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue>
                     {(value) =>
-                      t(ROTATION_STRATEGY_LABELS[String(value || "")] || "账号轮转")
+                      t(
+                        ROTATION_STRATEGY_LABELS[String(value || "")] ||
+                          "账号轮转",
+                      )
                     }
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start">
                   <SelectItem value="account_rotation">{t("账号轮转")}</SelectItem>
+                  <SelectItem value="hybrid_prefer_account_rotation">
+                    {t("混合-优先账号池")}
+                  </SelectItem>
+                  <SelectItem value="hybrid_prefer_aggregate_api_rotation">
+                    {t("混合-优先API聚合")}
+                  </SelectItem>
+                  <SelectItem value="hybrid_balanced_rotation">
+                    {t("混合-均衡模式")}
+                  </SelectItem>
                   <SelectItem value="aggregate_api_rotation">
                     {t("聚合API轮转")}
                   </SelectItem>
@@ -336,16 +341,55 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
               </Select>
             </div>
             <p className="col-span-2 -mt-1 text-[11px] text-muted-foreground">
-              {t("账号轮转保持现有路由逻辑；聚合API轮转会直接透传请求。")}
+              {t(
+                "账号轮转只走账号池；聚合API轮转只走聚合 API；混合模式会同时利用两侧资源，并按优先级或均衡规则做回退。",
+              )}
             </p>
           </div>
 
-          {rotationStrategy === "account_rotation" ? (
+          {AGGREGATE_API_ENABLED_STRATEGIES.has(rotationStrategy) ? (
+            <div className="grid gap-2">
+              <Label>{t("聚合 API")}</Label>
+              <Select
+                value={aggregateApiId}
+                onValueChange={(value) => value && setAggregateApiId(value)}
+                disabled={!isServiceReady}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue>
+                    {(value) => {
+                      const nextValue = String(value || "").trim();
+                      if (!nextValue || nextValue === "auto") {
+                        return t("自动选择");
+                      }
+                      const matched = aggregateApis.find((item) => item.id === nextValue);
+                      return matched ? aggregateApiLabel(matched) : nextValue;
+                    }}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent align="start">
+                  <SelectItem value="auto">{t("自动选择")}</SelectItem>
+                  {aggregateApis.map((item) => (
+                    <SelectItem key={item.id} value={item.id}>
+                      {aggregateApiLabel(item)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-muted-foreground">
+                {t(
+                  "纯聚合或混合模式下可指定优先聚合 API；留空时按当前聚合路由策略自动选择。",
+                )}
+              </p>
+            </div>
+          ) : null}
+
+          {ACCOUNT_FILTER_ENABLED_STRATEGIES.has(rotationStrategy) ? (
             <div className="grid gap-2">
               <Label>{t("账号组筛选")}</Label>
               <Select
                 value={accountPlanFilter}
-                onValueChange={(val) => val && setAccountPlanFilter(val)}
+                onValueChange={(value) => value && setAccountPlanFilter(value)}
                 disabled={!isServiceReady}
               >
                 <SelectTrigger className="w-full">
@@ -359,29 +403,27 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start">
-                  {Object.entries(ACCOUNT_PLAN_FILTER_LABELS).map(
-                    ([value, label]) => (
-                      <SelectItem key={value} value={value}>
-                        {t(label)}
-                      </SelectItem>
-                    ),
-                  )}
+                  {Object.entries(ACCOUNT_PLAN_FILTER_LABELS).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {t(label)}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
               <p className="text-[11px] text-muted-foreground">
                 {t(
-                  "仅对账号轮转生效，可限制这把平台密钥只从指定账号计划类型中选路由账号。",
+                  "账号池参与轮转时生效，可限制这把平台密钥只从指定账号计划类型中选路由账号。",
                 )}
               </p>
             </div>
           ) : null}
 
           <div className="grid grid-cols-2 gap-4">
-            <div className="grid gap-2 content-start">
+            <div className="grid content-start gap-2">
               <Label>{t("协议类型")}</Label>
               <Select
                 value={protocolType}
-                onValueChange={(val) => val && setProtocolType(val)}
+                onValueChange={(value) => value && setProtocolType(value)}
                 disabled={!isServiceReady}
               >
                 <SelectTrigger className="w-full">
@@ -389,33 +431,39 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
                     {(value) =>
                       t(
                         PROTOCOL_LABELS[String(value || "")] ||
-                          "通配兼容 (Codex / Claude Code / Gemini CLI)",
+                          "通用兼容 (Codex / Claude Code / Gemini CLI)",
                       )
                     }
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start">
                   <SelectItem value="openai_compat">
-                    {t("通配兼容 (Codex / Claude Code / Gemini CLI)")}
+                    {t("通用兼容 (Codex / Claude Code / Gemini CLI)")}
                   </SelectItem>
                 </SelectContent>
               </Select>
               <p className="min-h-[32px] text-[11px] text-muted-foreground">
-                {t("默认按路径通配：")}<code>/v1/messages*</code> {t("走 Claude 语义，")}<code>/v1beta/models/*:generateContent</code> {t("这类路径走 Gemini 语义，其它标准路径走 Codex / OpenAI 语义。")}
+                {t("默认按路径适配，")}
+                <code>/v1/messages*</code>
+                {t(" 走 Claude 语义，")}
+                <code>/v1beta/models/*:generateContent</code>
+                {t(" 这类路径走 Gemini 语义，其它标准路径走 Codex / OpenAI 语义。")}
               </p>
             </div>
-            <div className="grid gap-2 content-start">
+            <div className="grid content-start gap-2">
               <Label>{t("绑定模型 (可选)")}</Label>
               <Select
                 value={modelSlug}
-                onValueChange={(val) => val && setModelSlug(val)}
+                onValueChange={(value) => value && setModelSlug(value)}
                 disabled={!isServiceReady}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue placeholder={t("跟随请求")}>
                     {(value) => {
                       const nextValue = String(value || "").trim();
-                      if (!nextValue || nextValue === "auto") return t("跟随请求");
+                      if (!nextValue || nextValue === "auto") {
+                        return t("跟随请求");
+                      }
                       const resolvedModel = findBestMatchingModel(
                         models?.models || [],
                         nextValue,
@@ -440,15 +488,15 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
           </div>
 
           <div className="grid grid-cols-2 gap-4">
-            <div className="grid gap-2 content-start">
+            <div className="grid content-start gap-2">
               <Label>{t("推理等级 (可选)")}</Label>
               <Select
                 value={reasoningEffort}
-                onValueChange={(val) => val && setReasoningEffort(val)}
+                onValueChange={(value) => value && setReasoningEffort(value)}
                 disabled={!isServiceReady}
               >
                 <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("跟随请求等级")}>
+                  <SelectValue placeholder={t("跟随请求等级")}>
                     {(value) => {
                       const nextValue = String(value || "").trim();
                       if (!nextValue) return t("跟随请求等级");
@@ -468,15 +516,15 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
                 {t("会覆盖请求里的 reasoning effort。")}
               </p>
             </div>
-            <div className="grid gap-2 content-start">
+            <div className="grid content-start gap-2">
               <Label>{t("服务等级 (可选)")}</Label>
               <Select
                 value={serviceTier}
-                onValueChange={(val) => val && setServiceTier(val)}
+                onValueChange={(value) => value && setServiceTier(value)}
                 disabled={!isServiceReady}
               >
                 <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("跟随请求")}>
+                  <SelectValue placeholder={t("跟随请求")}>
                     {(value) => {
                       const nextValue = String(value || "").trim();
                       if (!nextValue) return t("跟随请求");
@@ -495,27 +543,35 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
             </div>
           </div>
 
-          {generatedKey && (
-            <div className="space-y-2 pt-4 border-t">
-              <Label className="text-xs text-primary flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5" /> {t("平台密钥已生成")}
+          <div className="grid gap-2">
+            <Label htmlFor="upstreamBaseUrl">{t("上游 Base URL (可选)")}</Label>
+            <Input
+              id="upstreamBaseUrl"
+              placeholder="https://api.openai.com/v1"
+              value={upstreamBaseUrl}
+              disabled={!isServiceReady}
+              onChange={(e) => setUpstreamBaseUrl(e.target.value)}
+            />
+          </div>
+
+          {generatedKey ? (
+            <div className="space-y-2 border-t pt-4">
+              <Label className="flex items-center gap-1.5 text-xs text-primary">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {t("平台密钥已生成")}
               </Label>
               <div className="flex gap-2">
                 <Input
                   value={generatedKey}
                   readOnly
-                  className="font-mono text-sm bg-primary/5"
+                  className="bg-primary/5 font-mono text-sm"
                 />
-                <Button
-                  variant="outline"
-                  onClick={() => void copyKey()}
-                  disabled={!generatedKey}
-                >
+                <Button variant="outline" onClick={() => void copyKey()} disabled={!generatedKey}>
                   <Clipboard className="h-4 w-4" />
                 </Button>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
 
         <DialogFooter>
@@ -525,14 +581,11 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
           >
             {generatedKey ? t("关闭") : t("取消")}
           </DialogClose>
-          {!generatedKey && (
-            <Button
-              onClick={handleSave}
-              disabled={!isServiceReady || isLoading}
-            >
+          {!generatedKey ? (
+            <Button onClick={handleSave} disabled={!isServiceReady || isLoading}>
               {isLoading ? t("保存中...") : t("完成")}
             </Button>
-          )}
+          ) : null}
         </DialogFooter>
       </DialogContent>
     </Dialog>

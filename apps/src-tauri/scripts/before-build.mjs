@@ -255,12 +255,15 @@ function resolvePnpmCommand() {
   const windowsCandidates = [
     { command: resolve(nodeBinDir, "pnpm.cmd"), args: baseArgs },
     { command: resolve(nodeBinDir, "corepack.cmd"), args: ["pnpm", ...baseArgs] },
+    { command: resolve(nodeBinDir, "npm.cmd"), args: ["--prefix", frontendDir, "run", task] },
     { command: "pnpm.cmd", args: baseArgs },
     { command: "corepack.cmd", args: ["pnpm", ...baseArgs] },
+    { command: "npm.cmd", args: ["--prefix", frontendDir, "run", task] },
   ];
   const defaultCandidates = [
     { command: "pnpm", args: baseArgs },
     { command: "corepack", args: ["pnpm", ...baseArgs] },
+    { command: "npm", args: ["--prefix", frontendDir, "run", task] },
   ];
 
   const candidates = process.platform === "win32" ? windowsCandidates : defaultCandidates;

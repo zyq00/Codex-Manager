@@ -1,7 +1,9 @@
 use crate::apikey::service_tier::normalize_service_tier_owned;
 use crate::apikey_profile::{
     normalize_protocol_type, normalize_rotation_strategy, normalize_static_headers_json,
-    normalize_upstream_base_url, profile_from_protocol, ROTATION_AGGREGATE_API,
+    normalize_upstream_base_url, profile_from_protocol, ROTATION_ACCOUNT,
+    ROTATION_ACCOUNT_AGGREGATE_API, ROTATION_AGGREGATE_API, ROTATION_HYBRID_BALANCED,
+    ROTATION_HYBRID_PREFER_ACCOUNT, ROTATION_HYBRID_PREFER_AGGREGATE_API,
 };
 use crate::reasoning_effort::normalize_reasoning_effort;
 use crate::storage_helpers::open_storage;
@@ -53,7 +55,12 @@ pub(crate) fn update_api_key_model(
         .and_then(normalize_reasoning_effort);
     let normalized_service_tier = normalize_service_tier_owned(service_tier)?;
     let normalized_rotation_strategy = normalize_rotation_strategy(rotation_strategy)?;
-    let normalized_aggregate_api_id = if normalized_rotation_strategy == ROTATION_AGGREGATE_API {
+    let normalized_aggregate_api_id = if normalized_rotation_strategy == ROTATION_AGGREGATE_API
+        || normalized_rotation_strategy == ROTATION_ACCOUNT_AGGREGATE_API
+        || normalized_rotation_strategy == ROTATION_HYBRID_PREFER_ACCOUNT
+        || normalized_rotation_strategy == ROTATION_HYBRID_PREFER_AGGREGATE_API
+        || normalized_rotation_strategy == ROTATION_HYBRID_BALANCED
+    {
         aggregate_api_id
             .as_deref()
             .map(str::trim)
@@ -63,7 +70,12 @@ pub(crate) fn update_api_key_model(
         None
     };
     let normalized_account_plan_filter =
-        if normalized_rotation_strategy == crate::apikey_profile::ROTATION_ACCOUNT {
+        if normalized_rotation_strategy == ROTATION_ACCOUNT
+            || normalized_rotation_strategy == ROTATION_ACCOUNT_AGGREGATE_API
+            || normalized_rotation_strategy == ROTATION_HYBRID_PREFER_ACCOUNT
+            || normalized_rotation_strategy == ROTATION_HYBRID_PREFER_AGGREGATE_API
+            || normalized_rotation_strategy == ROTATION_HYBRID_BALANCED
+        {
             crate::account_plan::normalize_account_plan_filter(account_plan_filter)?
         } else {
             None

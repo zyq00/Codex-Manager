@@ -19,6 +19,9 @@ pub(super) enum GatewayUpstreamExecutorKind {
 pub(super) enum GatewayUpstreamRouteKind {
     AccountRotation,
     AggregateApi,
+    HybridPreferAccount,
+    HybridPreferAggregateApi,
+    HybridBalanced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +48,16 @@ pub(super) fn resolve_gateway_upstream_execution_plan(
 ) -> GatewayUpstreamExecutionPlan {
     let route_kind = if rotation_strategy == crate::apikey_profile::ROTATION_AGGREGATE_API {
         GatewayUpstreamRouteKind::AggregateApi
+    } else if rotation_strategy == crate::apikey_profile::ROTATION_HYBRID_PREFER_ACCOUNT
+        || rotation_strategy == crate::apikey_profile::ROTATION_ACCOUNT_AGGREGATE_API
+    {
+        GatewayUpstreamRouteKind::HybridPreferAccount
+    } else if rotation_strategy
+        == crate::apikey_profile::ROTATION_HYBRID_PREFER_AGGREGATE_API
+    {
+        GatewayUpstreamRouteKind::HybridPreferAggregateApi
+    } else if rotation_strategy == crate::apikey_profile::ROTATION_HYBRID_BALANCED {
+        GatewayUpstreamRouteKind::HybridBalanced
     } else {
         GatewayUpstreamRouteKind::AccountRotation
     };
@@ -201,6 +214,33 @@ mod tests {
             GatewayUpstreamExecutionPlan {
                 executor_kind: GatewayUpstreamExecutorKind::Gemini,
                 route_kind: GatewayUpstreamRouteKind::AggregateApi,
+            }
+        );
+        assert_eq!(
+            resolve_gateway_upstream_execution_plan(
+                "openai_compat",
+                "hybrid_prefer_account_rotation"
+            ),
+            GatewayUpstreamExecutionPlan {
+                executor_kind: GatewayUpstreamExecutorKind::CodexResponses,
+                route_kind: GatewayUpstreamRouteKind::HybridPreferAccount,
+            }
+        );
+        assert_eq!(
+            resolve_gateway_upstream_execution_plan(
+                "openai_compat",
+                "hybrid_prefer_aggregate_api_rotation"
+            ),
+            GatewayUpstreamExecutionPlan {
+                executor_kind: GatewayUpstreamExecutorKind::CodexResponses,
+                route_kind: GatewayUpstreamRouteKind::HybridPreferAggregateApi,
+            }
+        );
+        assert_eq!(
+            resolve_gateway_upstream_execution_plan("openai_compat", "hybrid_balanced_rotation"),
+            GatewayUpstreamExecutionPlan {
+                executor_kind: GatewayUpstreamExecutorKind::CodexResponses,
+                route_kind: GatewayUpstreamRouteKind::HybridBalanced,
             }
         );
     }

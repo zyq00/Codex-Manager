@@ -16,6 +16,15 @@ use super::proxy_pipeline::request_setup::prepare_request_setup;
 use super::proxy_pipeline::response_finalize::respond_terminal;
 use super::support::precheck::{prepare_candidates_for_proxy, CandidatePrecheckResult};
 
+fn is_hybrid_route_kind(value: GatewayUpstreamRouteKind) -> bool {
+    matches!(
+        value,
+        GatewayUpstreamRouteKind::HybridPreferAccount
+            | GatewayUpstreamRouteKind::HybridPreferAggregateApi
+            | GatewayUpstreamRouteKind::HybridBalanced
+    )
+}
+
 /// 函数 `exhausted_gateway_error_for_log`
 ///
 /// 作者: gaohongshun
@@ -96,6 +105,9 @@ fn route_kind_label(value: GatewayUpstreamRouteKind) -> &'static str {
     match value {
         GatewayUpstreamRouteKind::AccountRotation => "account_rotation",
         GatewayUpstreamRouteKind::AggregateApi => "aggregate_api",
+        GatewayUpstreamRouteKind::HybridPreferAccount => "hybrid_prefer_account",
+        GatewayUpstreamRouteKind::HybridPreferAggregateApi => "hybrid_prefer_aggregate_api",
+        GatewayUpstreamRouteKind::HybridBalanced => "hybrid_balanced",
     }
 }
 
@@ -106,6 +118,34 @@ fn provider_upstream_hint(
         GatewayUpstreamExecutorKind::Claude => Some(("Claude", "claude")),
         GatewayUpstreamExecutorKind::Gemini => Some(("Gemini", "gemini")),
         GatewayUpstreamExecutorKind::CodexResponses => None,
+    }
+}
+
+fn should_try_aggregate_first(
+    value: GatewayUpstreamRouteKind,
+    key_id: &str,
+    model: Option<&str>,
+) -> bool {
+    match value {
+        GatewayUpstreamRouteKind::AggregateApi => true,
+        GatewayUpstreamRouteKind::HybridPreferAggregateApi => true,
+        GatewayUpstreamRouteKind::HybridPreferAccount => false,
+        GatewayUpstreamRouteKind::HybridBalanced => {
+            let key = format!(
+                "{}|{}|hybrid",
+                key_id.trim(),
+                model
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .unwrap_or("-")
+            );
+            let mut bytes = 0_u64;
+            for part in key.as_bytes() {
+                bytes = bytes.wrapping_mul(131).wrapping_add(u64::from(*part));
+            }
+            bytes % 2 == 0
+        }
+        GatewayUpstreamRouteKind::AccountRotation => false,
     }
 }
 
@@ -187,7 +227,8 @@ fn proxy_with_aggregate_candidates(
     request_deadline: Option<Instant>,
     started_at: Instant,
     aggregate_api_candidates: Vec<codexmanager_core::storage::AggregateApi>,
-) -> Result<(), String> {
+    allow_fallback_on_failure: bool,
+) -> Result<super::protocol::aggregate_api::AggregateProxyResult, String> {
     let mut aggregate_api_candidates = aggregate_api_candidates;
     super::protocol::aggregate_api::apply_gateway_route_strategy_to_aggregate_candidates(
         &mut aggregate_api_candidates,
@@ -215,6 +256,7 @@ fn proxy_with_aggregate_candidates(
             aggregate_api_candidates,
             request_deadline,
             started_at,
+            allow_fallback_on_failure,
         },
     )
 }
@@ -314,7 +356,7 @@ pub(in super::super) fn proxy_validated_request(
             aggregate_api_id.as_deref(),
         ) {
             Ok(aggregate_api_candidates) => {
-                return proxy_with_aggregate_candidates(
+                return match proxy_with_aggregate_candidates(
                     request,
                     &storage,
                     trace_id.as_str(),
@@ -332,7 +374,30 @@ pub(in super::super) fn proxy_validated_request(
                     request_deadline,
                     started_at,
                     aggregate_api_candidates,
-                );
+                    false,
+                )? {
+                    super::protocol::aggregate_api::AggregateProxyResult::Handled => Ok(()),
+                    super::protocol::aggregate_api::AggregateProxyResult::RetryWithAccounts {
+                        request,
+                        error_message: _,
+                    } => {
+                        return respond_aggregate_route_error(
+                            request,
+                            &storage,
+                            trace_id.as_str(),
+                            key_id.as_str(),
+                            original_path.as_str(),
+                            path.as_str(),
+                            request_method.as_str(),
+                            super::super::ResponseAdapter::Passthrough,
+                            effective_service_tier_for_log.as_deref(),
+                            model_for_log.as_deref(),
+                            reasoning_for_log.as_deref(),
+                            started_at,
+                            "aggregate api fallback is unavailable".to_string(),
+                        );
+                    }
+                };
             }
             Err(err)
                 if matches!(
@@ -385,6 +450,50 @@ pub(in super::super) fn proxy_validated_request(
             }
         }
     }
+
+    let request = if is_hybrid_route_kind(execution_plan.route_kind)
+        && should_try_aggregate_first(
+            execution_plan.route_kind,
+            key_id.as_str(),
+            model_for_log.as_deref(),
+        )
+    {
+        match super::protocol::aggregate_api::resolve_aggregate_api_rotation_candidates(
+            &storage,
+            protocol_type.as_str(),
+            aggregate_api_id.as_deref(),
+        ) {
+            Ok(aggregate_api_candidates) => match proxy_with_aggregate_candidates(
+                request,
+                &storage,
+                trace_id.as_str(),
+                key_id.as_str(),
+                original_path.as_str(),
+                path.as_str(),
+                request_method.as_str(),
+                &method,
+                &body,
+                client_is_stream,
+                model_for_log.as_deref(),
+                reasoning_for_log.as_deref(),
+                effective_service_tier_for_log.as_deref(),
+                aggregate_api_id.as_deref(),
+                request_deadline,
+                started_at,
+                aggregate_api_candidates,
+                true,
+            )? {
+                super::protocol::aggregate_api::AggregateProxyResult::Handled => return Ok(()),
+                super::protocol::aggregate_api::AggregateProxyResult::RetryWithAccounts {
+                    request,
+                    error_message: _,
+                } => request,
+            },
+            Err(_) => request,
+        }
+    } else {
+        request
+    };
 
     let (request, mut candidates) = match prepare_candidates_for_proxy(
         request,
@@ -499,6 +608,74 @@ pub(in super::super) fn proxy_validated_request(
         last_attempt_url,
         last_attempt_error,
     ) = exhausted;
+    if is_hybrid_route_kind(execution_plan.route_kind)
+        && !should_try_aggregate_first(
+            execution_plan.route_kind,
+            key_id.as_str(),
+            model_for_log.as_deref(),
+        )
+    {
+        match super::protocol::aggregate_api::resolve_aggregate_api_rotation_candidates(
+            &storage,
+            protocol_type.as_str(),
+            aggregate_api_id.as_deref(),
+        ) {
+            Ok(aggregate_api_candidates) => match proxy_with_aggregate_candidates(
+                request,
+                &storage,
+                trace_id.as_str(),
+                key_id.as_str(),
+                original_path.as_str(),
+                path.as_str(),
+                request_method.as_str(),
+                &method,
+                &body,
+                client_is_stream,
+                model_for_log.as_deref(),
+                reasoning_for_log.as_deref(),
+                effective_service_tier_for_log.as_deref(),
+                aggregate_api_id.as_deref(),
+                request_deadline,
+                started_at,
+                aggregate_api_candidates,
+                false,
+            )? {
+                super::protocol::aggregate_api::AggregateProxyResult::Handled => return Ok(()),
+                super::protocol::aggregate_api::AggregateProxyResult::RetryWithAccounts {
+                    request,
+                    error_message,
+                } => {
+                    let final_error = exhausted_gateway_error_for_log(
+                        attempted_account_ids.as_slice(),
+                        skipped_cooldown,
+                        skipped_inflight,
+                        last_attempt_error.as_deref(),
+                    );
+                    context.log_final_result(
+                        None,
+                        last_attempt_url.as_deref().or(Some(base)),
+                        503,
+                        RequestLogUsage::default(),
+                        Some(final_error.as_str()),
+                        started_at.elapsed().as_millis(),
+                        (!attempted_account_ids.is_empty())
+                            .then_some(attempted_account_ids.as_slice()),
+                    );
+                    return respond_terminal(
+                        request,
+                        503,
+                        crate::gateway::bilingual_error(
+                            final_error,
+                            format!("no available account; aggregate fallback failed: {error_message}"),
+                        ),
+                        Some(trace_id.as_str()),
+                    );
+                }
+            },
+            Err(_) => {}
+        }
+    }
+
     let final_error = exhausted_gateway_error_for_log(
         attempted_account_ids.as_slice(),
         skipped_cooldown,

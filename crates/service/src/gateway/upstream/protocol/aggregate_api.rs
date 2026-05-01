@@ -704,11 +704,17 @@ pub(in super::super) struct AggregateProxyRequest<'a> {
     pub aggregate_api_candidates: Vec<AggregateApi>,
     pub request_deadline: Option<Instant>,
     pub started_at: Instant,
+    pub allow_fallback_on_failure: bool,
+}
+
+pub(in super::super) enum AggregateProxyResult {
+    Handled,
+    RetryWithAccounts { request: Request, error_message: String },
 }
 
 pub(in super::super) fn proxy_aggregate_request(
     params: AggregateProxyRequest<'_>,
-) -> Result<(), String> {
+) -> Result<AggregateProxyResult, String> {
     let AggregateProxyRequest {
         request,
         storage,
@@ -727,9 +733,16 @@ pub(in super::super) fn proxy_aggregate_request(
         aggregate_api_candidates,
         request_deadline,
         started_at,
+        allow_fallback_on_failure,
     } = params;
     if aggregate_api_candidates.is_empty() {
         let message = "aggregate api not found".to_string();
+        if allow_fallback_on_failure {
+            return Ok(AggregateProxyResult::RetryWithAccounts {
+                request,
+                error_message: message,
+            });
+        }
         super::super::super::record_gateway_request_outcome(path, 404, Some("aggregate_api"));
         super::super::super::trace_log::log_request_final(
             trace_id,
@@ -741,7 +754,7 @@ pub(in super::super) fn proxy_aggregate_request(
         );
         let request = request;
         respond_error(request, 404, message.as_str(), Some(trace_id));
-        return Ok(());
+        return Ok(AggregateProxyResult::Handled);
     }
 
     let client = super::super::super::fresh_upstream_client();
@@ -787,6 +800,12 @@ pub(in super::super) fn proxy_aggregate_request(
                 let request = request
                     .take()
                     .expect("request should still be available for timeout response");
+                if allow_fallback_on_failure {
+                    return Ok(AggregateProxyResult::RetryWithAccounts {
+                        request,
+                        error_message: message,
+                    });
+                }
                 super::super::super::record_gateway_request_outcome(
                     path,
                     504,
@@ -826,7 +845,7 @@ pub(in super::super) fn proxy_aggregate_request(
                     Some(started_at.elapsed().as_millis()),
                 );
                 respond_error(request, 504, message.as_str(), Some(trace_id));
-                return Ok(());
+                return Ok(AggregateProxyResult::Handled);
             }
 
             let mut url = match build_upstream_url(candidate_url.as_str(), effective_path.as_str())
@@ -1051,7 +1070,7 @@ pub(in super::super) fn proxy_aggregate_request(
         }
 
         if succeeded {
-            return Ok(());
+            return Ok(AggregateProxyResult::Handled);
         }
 
         if candidate_idx + 1 < total_candidates {
@@ -1065,6 +1084,12 @@ pub(in super::super) fn proxy_aggregate_request(
     let request = request
         .take()
         .expect("request should still be available for failure response");
+    if allow_fallback_on_failure {
+        return Ok(AggregateProxyResult::RetryWithAccounts {
+            request,
+            error_message: message,
+        });
+    }
     super::super::super::record_gateway_request_outcome(path, status_code, Some("aggregate_api"));
     super::super::super::trace_log::log_request_final(
         trace_id,
@@ -1100,7 +1125,7 @@ pub(in super::super) fn proxy_aggregate_request(
         Some(started_at.elapsed().as_millis()),
     );
     respond_error(request, status_code, message.as_str(), Some(trace_id));
-    Ok(())
+    Ok(AggregateProxyResult::Handled)
 }
 
 #[cfg(test)]
